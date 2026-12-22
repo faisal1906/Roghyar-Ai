@@ -206,6 +206,15 @@ def upgrade():
                 RETURN QUERY SELECT NULL::uuid,NULL::text,'not_found'::text;
                 RETURN;
             END IF;
+            -- Revocation takes these keys exclusively, so a committed revocation is always observed here.
+            PERFORM pg_advisory_xact_lock_shared(16102,hashtext(decision_id::text));
+            PERFORM pg_advisory_xact_lock_shared(16102,hashtext(decision_row.approver::text));
+            IF EXISTS(SELECT 1 FROM roghyar.staff_clinic_revocations r WHERE r.hospital=staff.hospital
+                      AND ((r.kind='decision' AND r.subject=decision_id)
+                           OR (r.kind='approver' AND r.subject=decision_row.approver))) THEN
+                RETURN QUERY SELECT NULL::uuid,NULL::text,'revoked'::text;
+                RETURN;
+            END IF;
             IF decision_row.action='confirm' THEN
                 PERFORM pg_advisory_xact_lock_shared(79350919);
             END IF;
@@ -272,14 +281,16 @@ def upgrade():
         BEGIN
             IF NEW.result_status='confirmed' THEN
                 PERFORM roghyar.enqueue_notification(NEW.appointment_id,NEW.id,'clinic_confirmed');
-            ELSIF NEW.result_status='cancelled' THEN
+            ELSIF NEW.result_status IN ('cancelled','completed','no_show') THEN
                 UPDATE roghyar.notification_outbox SET invalidated_at=clock_timestamp(),
                     state=CASE WHEN state IN ('scheduled','pending','retry','leased') THEN 'cancelled' ELSE state END,
                     lease=CASE WHEN state='leased' THEN NULL ELSE lease END,
                     worker=CASE WHEN state='leased' THEN NULL ELSE worker END,
                     lease_until=CASE WHEN state='leased' THEN NULL ELSE lease_until END
                 WHERE appointment_id=NEW.appointment_id AND kind IN ('reminder24','reminder2') AND invalidated_at IS NULL;
-                PERFORM roghyar.enqueue_notification(NEW.appointment_id,NEW.id,'cancelled');
+                IF NEW.result_status='cancelled' THEN
+                    PERFORM roghyar.enqueue_notification(NEW.appointment_id,NEW.id,'cancelled');
+                END IF;
             END IF;
             RETURN NEW;
         END $$;
@@ -287,6 +298,100 @@ def upgrade():
         REVOKE ALL ON FUNCTION roghyar.staff_clinic_notification() FROM PUBLIC;
         CREATE TRIGGER staff_clinic_notification AFTER INSERT ON roghyar.staff_clinic_events
             FOR EACH ROW EXECUTE FUNCTION roghyar.staff_clinic_notification();
+
+        -- Restrictive clinic authority withdrawal. Revocation can only remove authority.
+        CREATE TABLE roghyar.staff_clinic_revocations (
+            kind text NOT NULL CHECK(kind IN ('decision','approver')),
+            subject uuid NOT NULL,
+            hospital uuid NOT NULL REFERENCES roghyar.hospitals(id),
+            evidence_digest text NOT NULL CHECK(evidence_digest ~ '^[a-f0-9]{64}$'),
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY(kind,subject,hospital)
+        );
+        ALTER TABLE roghyar.staff_clinic_revocations ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE roghyar.staff_clinic_revocations FORCE ROW LEVEL SECURITY;
+        REVOKE ALL ON roghyar.staff_clinic_revocations FROM PUBLIC;
+        GRANT SELECT,INSERT ON roghyar.staff_clinic_revocations TO roghyar_staff_provisioner;
+        CREATE POLICY staff_clinic_revoke ON roghyar.staff_clinic_revocations TO roghyar_staff_provisioner
+            USING(true) WITH CHECK(true);
+        GRANT SELECT ON roghyar.staff_clinic_revocations TO roghyar_staff_custody;
+        CREATE POLICY staff_clinic_revocation_read ON roghyar.staff_clinic_revocations FOR SELECT
+            TO roghyar_staff_custody USING(true);
+
+        -- One append-only outcome per staff request, recorded only by LOC-05 directory operators.
+        CREATE TABLE roghyar.staff_proposal_outcomes (
+            proposal uuid PRIMARY KEY REFERENCES roghyar.staff_audit(id),
+            hospital uuid NOT NULL REFERENCES roghyar.hospitals(id),
+            outcome text NOT NULL CHECK(outcome IN ('incorporated','declined','withdrawal_recorded')),
+            doctor_id uuid NOT NULL,
+            doctor_revision integer,
+            reason text CHECK(reason IN ('evidence_insufficient','duplicate','out_of_scope','superseded')),
+            processor name NOT NULL DEFAULT session_user,
+            recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY(doctor_id,doctor_revision) REFERENCES roghyar.doctor_revisions(doctor_id,revision),
+            CHECK((outcome='declined')=(reason IS NOT NULL)),
+            CHECK(outcome='declined' OR doctor_revision IS NOT NULL)
+        );
+        ALTER TABLE roghyar.staff_proposal_outcomes ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE roghyar.staff_proposal_outcomes FORCE ROW LEVEL SECURITY;
+        REVOKE ALL ON roghyar.staff_proposal_outcomes FROM PUBLIC;
+        CREATE FUNCTION roghyar.verify_staff_proposal_outcome() RETURNS trigger
+        LANGUAGE plpgsql SET search_path=pg_catalog AS $$
+        DECLARE request record;
+        BEGIN
+            SELECT s.hospital,s.action,s.target INTO request FROM roghyar.staff_audit s WHERE s.id=NEW.proposal;
+            IF NOT FOUND OR request.hospital<>NEW.hospital OR request.target<>NEW.doctor_id
+               OR (NEW.outcome='incorporated' AND request.action NOT IN
+                   ('doctor_proposal','doctor_correction','schedule_proposal','schedule_correction'))
+               OR (NEW.outcome='withdrawal_recorded' AND request.action NOT IN ('doctor_withdrawal','schedule_withdrawal'))
+               OR (NEW.doctor_revision IS NOT NULL AND NOT EXISTS(SELECT 1 FROM roghyar.doctor_revisions r
+                   WHERE r.doctor_id=NEW.doctor_id AND r.revision=NEW.doctor_revision AND r.hospital_id=NEW.hospital))
+            THEN RAISE EXCEPTION 'Proposal outcome does not match the staff request' USING ERRCODE='23514'; END IF;
+            RETURN NEW;
+        END $$;
+        REVOKE ALL ON FUNCTION roghyar.verify_staff_proposal_outcome() FROM PUBLIC;
+        CREATE TRIGGER staff_proposal_outcome BEFORE INSERT ON roghyar.staff_proposal_outcomes
+            FOR EACH ROW EXECUTE FUNCTION roghyar.verify_staff_proposal_outcome();
+        GRANT SELECT,INSERT(proposal,hospital,outcome,doctor_id,doctor_revision,reason)
+            ON roghyar.staff_proposal_outcomes TO roghyar_doc_importer,roghyar_doc_operator;
+        CREATE POLICY doc_importer ON roghyar.staff_proposal_outcomes TO roghyar_doc_importer
+            USING(EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s WHERE s.login=session_user
+                         AND s.kind='importer' AND s.hospital_id=staff_proposal_outcomes.hospital))
+            WITH CHECK(outcome='incorporated' AND EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s
+                       WHERE s.login=session_user AND s.kind='importer' AND s.hospital_id=staff_proposal_outcomes.hospital));
+        CREATE POLICY doc_operator ON roghyar.staff_proposal_outcomes TO roghyar_doc_operator
+            USING(EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s WHERE s.login=session_user
+                         AND s.kind='operator' AND s.hospital_id=staff_proposal_outcomes.hospital))
+            WITH CHECK(outcome IN ('declined','withdrawal_recorded') AND EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s
+                       WHERE s.login=session_user AND s.kind='operator' AND s.hospital_id=staff_proposal_outcomes.hospital));
+        GRANT SELECT(id,hospital,action,target,submission,recorded_at) ON roghyar.staff_audit
+            TO roghyar_doc_importer,roghyar_doc_operator;
+        CREATE POLICY doc_importer ON roghyar.staff_audit FOR SELECT TO roghyar_doc_importer
+            USING(EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s WHERE s.login=session_user
+                         AND s.kind='importer' AND s.hospital_id=staff_audit.hospital));
+        CREATE POLICY doc_operator ON roghyar.staff_audit FOR SELECT TO roghyar_doc_operator
+            USING(EXISTS(SELECT 1 FROM roghyar.doctor_operator_scope s WHERE s.login=session_user
+                         AND s.kind='operator' AND s.hospital_id=staff_audit.hospital));
+        GRANT SELECT ON roghyar.staff_proposal_outcomes TO roghyar_staff_runtime;
+        CREATE POLICY staff_outcomes_read ON roghyar.staff_proposal_outcomes FOR SELECT TO roghyar_staff_runtime
+            USING(hospital IN (SELECT a.hospital FROM roghyar.staff_access() a));
+
+        -- Facility audit trail for administrators and auditors. No patient or credential columns.
+        GRANT SELECT(id,appointment_id,actor,revision,hospital,prior_status,result_status,happened_at)
+            ON roghyar.staff_clinic_events TO roghyar_staff_runtime;
+        CREATE POLICY staff_clinic_audit ON roghyar.staff_clinic_events FOR SELECT TO roghyar_staff_runtime
+            USING(EXISTS(SELECT 1 FROM roghyar.staff_access() a WHERE a.hospital=staff_clinic_events.hospital
+                          AND (a.staff_role IN ('hospital_admin','auditor') OR a.subject=staff_clinic_events.actor)));
+        GRANT SELECT(subject,revision,hospital,role,active,approver,recorded_at)
+            ON roghyar.staff_memberships TO roghyar_staff_runtime;
+        CREATE POLICY staff_membership_audit ON roghyar.staff_memberships FOR SELECT TO roghyar_staff_runtime
+            USING(EXISTS(SELECT 1 FROM roghyar.staff_access() a WHERE a.hospital=staff_memberships.hospital
+                          AND a.staff_role IN ('hospital_admin','auditor')));
+
+        -- BK-05 reminder handoff reads only confirmed clinic events. Reminder authority stays a separate proof.
+        GRANT SELECT(id,appointment_id,hospital,result_status) ON roghyar.staff_clinic_events TO roghyar_notification_worker;
+        CREATE POLICY staff_clinic_reminder_handoff ON roghyar.staff_clinic_events FOR SELECT
+            TO roghyar_notification_worker USING(result_status='confirmed');
 
     """)
 
@@ -299,8 +404,12 @@ def downgrade():
                 OR EXISTS(SELECT 1 FROM roghyar.staff_audit)
                 OR EXISTS(SELECT 1 FROM roghyar.staff_clinic_approvals)
                 OR EXISTS(SELECT 1 FROM roghyar.staff_clinic_events)
+                OR EXISTS(SELECT 1 FROM roghyar.staff_clinic_revocations)
+                OR EXISTS(SELECT 1 FROM roghyar.staff_proposal_outcomes)
             THEN RAISE EXCEPTION 'Staff history requires approved archival'; END IF;
         END $$;
+        DROP TABLE roghyar.staff_proposal_outcomes,roghyar.staff_clinic_revocations;
+        DROP FUNCTION roghyar.verify_staff_proposal_outcome();
         DROP TRIGGER staff_clinic_notification ON roghyar.staff_clinic_events;
         DROP FUNCTION roghyar.staff_clinic_notification();
         ALTER TABLE roghyar.notification_outbox DROP CONSTRAINT notification_outbox_kind_check;

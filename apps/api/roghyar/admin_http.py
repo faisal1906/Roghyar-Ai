@@ -46,7 +46,8 @@ def private_admin_router(login: StaffLogin, service: StaffService, *, origin: st
         except AdminDenied as exc:
             codes={"unauthenticated":ErrorCode.UNAUTHENTICATED,"forbidden":ErrorCode.FORBIDDEN,
                    "not_found":ErrorCode.NOT_FOUND,"stale_revision":ErrorCode.CONFLICT,
-                   "idempotency_conflict":ErrorCode.CONFLICT,"invalid_transition":ErrorCode.CONFLICT}
+                   "idempotency_conflict":ErrorCode.CONFLICT,"invalid_transition":ErrorCode.CONFLICT,
+                   "revoked":ErrorCode.CONFLICT,"schedule_unavailable":ErrorCode.CONFLICT}
             raise APIError(codes.get(str(exc),ErrorCode.DEPENDENCY_UNAVAILABLE)) from None
 
     def reply(value,status=200):
@@ -66,7 +67,7 @@ def private_admin_router(login: StaffLogin, service: StaffService, *, origin: st
         return reply({"status":"revoked"})
 
     @router.get("/{section}",include_in_schema=False)
-    async def get(section:Literal["doctors","schedules","appointments","audit"],request:Request):
+    async def get(section:Literal["doctors","schedules","appointments","audit","proposals"],request:Request):
         proof=token(request)
         if set(request.query_params)-{"limit"} or len(request.query_params.multi_items())>1:
             raise APIError(ErrorCode.VALIDATION_ERROR)

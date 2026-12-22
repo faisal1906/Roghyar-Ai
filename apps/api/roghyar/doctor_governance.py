@@ -165,7 +165,8 @@ class DoctorDirectory:
     def identity(candidate):
         return {"doctor": candidate.doctor_id, "hospital": candidate.hospital_id, "revision": candidate.revision}
 
-    def submit(self, candidate: DoctorRevision, evidence: Mapping[str, bytes]):
+    def submit(self, candidate: DoctorRevision, evidence: Mapping[str, bytes], proposal: UUID | None = None):
+        """Stage a candidate. A referenced staff proposal only becomes a candidate; reviews remain independent."""
         candidate = DoctorRevision.model_validate(candidate.model_dump())
         identity = self.identity(candidate)
         sources = (*candidate.evidence_for("credential"), candidate.schedule_source)
@@ -199,7 +200,59 @@ class DoctorDirectory:
             """), identity | {"hospital_revision": candidate.hospital_revision, "registry": candidate.registry,
                               "registration": candidate.registration, "digest": candidate.digest(),
                               "body": candidate.model_dump_json()})
+            if proposal is not None:
+                self.incorporate(conn, candidate, previous, proposal)
         return "submitted"
+
+    @staticmethod
+    def staff_request(conn, proposal, hospital, actions):
+        if not isinstance(proposal, UUID):
+            raise DirectoryDenied("proposal_unavailable")
+        row = conn.execute(text("""
+            SELECT s.action,s.target,s.submission FROM roghyar.staff_audit s
+            WHERE s.id=:id AND s.hospital=:hospital
+              AND NOT EXISTS(SELECT 1 FROM roghyar.staff_proposal_outcomes o WHERE o.proposal=s.id)
+        """), {"id": proposal, "hospital": hospital}).one_or_none()
+        if row is None:
+            raise DirectoryDenied("proposal_unavailable")
+        if row.action not in actions:
+            raise DirectoryDenied("proposal_mismatch")
+        return row
+
+    def incorporate(self, conn, candidate, previous, proposal):
+        row = self.staff_request(conn, proposal, candidate.hospital_id, (
+            "doctor_proposal", "doctor_correction", "schedule_proposal", "schedule_correction"))
+        request = row.submission
+        schedule_request = row.action.startswith("schedule_")
+        bound = candidate.schedule_source if schedule_request else candidate.affiliation
+        try:
+            same_schedule = not schedule_request or (
+                Schedule.model_validate_json(canonical(request.get("schedule"))) == candidate.schedule)
+        except (ValueError, TypeError):
+            same_schedule = False
+        if (row.target != candidate.doctor_id or request.get("evidence") != bound.evidence_digest or not same_schedule
+                or (row.action == "doctor_proposal") != (previous is None)
+                or previous is not None and not isinstance(request.get("expected_revision"), int)
+                or previous is not None and request["expected_revision"] >= candidate.revision):
+            raise DirectoryDenied("proposal_mismatch")
+        conn.execute(text("""
+            INSERT INTO roghyar.staff_proposal_outcomes(proposal,hospital,outcome,doctor_id,doctor_revision)
+            VALUES(:proposal,:hospital,'incorporated',:doctor,:revision)
+        """), {"proposal": proposal, "hospital": candidate.hospital_id, "doctor": candidate.doctor_id,
+               "revision": candidate.revision})
+
+    def decline(self, proposal: UUID, hospital: UUID,
+                reason: Literal["evidence_insufficient", "duplicate", "out_of_scope", "superseded"]):
+        if reason not in ("evidence_insufficient", "duplicate", "out_of_scope", "superseded"):
+            raise DirectoryDenied("invalid_outcome")
+        with self.transaction("operator", hospital) as (conn, _, _):
+            row = self.staff_request(conn, proposal, hospital, (
+                "doctor_proposal", "doctor_correction", "doctor_withdrawal",
+                "schedule_proposal", "schedule_correction", "schedule_withdrawal"))
+            conn.execute(text("""
+                INSERT INTO roghyar.staff_proposal_outcomes(proposal,hospital,outcome,doctor_id,reason)
+                VALUES(:proposal,:hospital,'declined',:doctor,:reason)
+            """), {"proposal": proposal, "hospital": hospital, "doctor": row.target, "reason": reason})
 
     @staticmethod
     def assert_unrevoked(conn, candidate, proofs):
@@ -306,5 +359,20 @@ class DoctorDirectory:
                 VALUES(:hospital,:kind,:subject) ON CONFLICT DO NOTHING
             """), {"hospital": hospital, "kind": kind, "subject": subject})
 
-    def withdraw(self, doctor: UUID, hospital: UUID, revision: int):
-        self.revoke(hospital, "revision", f"{doctor}:{revision}")
+    def withdraw(self, doctor: UUID, hospital: UUID, revision: int, proposal: UUID | None = None):
+        if proposal is None:
+            return self.revoke(hospital, "revision", f"{doctor}:{revision}")
+        if type(revision) is not int or revision < 1:
+            raise DirectoryDenied("invalid_revocation")
+        with self.transaction("operator", hospital) as (conn, _, _):
+            row = self.staff_request(conn, proposal, hospital, ("doctor_withdrawal", "schedule_withdrawal"))
+            if row.target != doctor or row.submission.get("expected_revision") != revision:
+                raise DirectoryDenied("proposal_mismatch")
+            conn.execute(text("""
+                INSERT INTO roghyar.doctor_revocations(hospital_id,kind,subject)
+                VALUES(:hospital,'revision',:subject) ON CONFLICT DO NOTHING
+            """), {"hospital": hospital, "subject": f"{doctor}:{revision}"})
+            conn.execute(text("""
+                INSERT INTO roghyar.staff_proposal_outcomes(proposal,hospital,outcome,doctor_id,doctor_revision)
+                VALUES(:proposal,:hospital,'withdrawal_recorded',:doctor,:revision)
+            """), {"proposal": proposal, "hospital": hospital, "doctor": doctor, "revision": revision})

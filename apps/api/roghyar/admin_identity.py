@@ -86,7 +86,7 @@ class Proposal(SearchModel):
 
 
 class Page(SearchModel):
-    section: Literal["doctors","schedules","appointments","audit"]
+    section: Literal["doctors","schedules","appointments","audit","proposals"]
     limit: Annotated[int,Field(ge=1,le=50)] = 20
 
 
@@ -178,8 +178,20 @@ PAGES = {
                     ORDER BY doctor_id LIMIT :limit""",
     "appointments": """SELECT id,doctor_id,slot_start,slot_end,status,status_changed_at FROM roghyar.appointments
                        ORDER BY slot_start DESC,id DESC LIMIT :limit""",
-    "audit": """SELECT id,actor,revision,action,target,recorded_at FROM roghyar.staff_audit
-                ORDER BY recorded_at DESC,id DESC LIMIT :limit""",
+    "audit": """SELECT id,actor,revision,action,target,recorded_at FROM (
+                    SELECT id,actor,revision,action,target,recorded_at FROM roghyar.staff_audit
+                    UNION ALL
+                    SELECT id,actor,revision,'clinic_'||result_status,appointment_id,happened_at
+                    FROM roghyar.staff_clinic_events
+                    UNION ALL
+                    SELECT md5(subject::text||':'||revision)::uuid,approver,revision,
+                           CASE WHEN active THEN 'membership_'||role ELSE 'membership_suspended' END,subject,recorded_at
+                    FROM roghyar.staff_memberships
+                ) trail ORDER BY recorded_at DESC,id DESC LIMIT :limit""",
+    "proposals": """SELECT s.id,s.action,s.target,s.recorded_at,coalesce(o.outcome,'submitted_for_review') AS status,
+                           o.doctor_revision,o.reason
+                    FROM roghyar.staff_audit s LEFT JOIN roghyar.staff_proposal_outcomes o ON o.proposal=s.id
+                    ORDER BY s.recorded_at DESC,s.id DESC LIMIT :limit""",
 }
 
 

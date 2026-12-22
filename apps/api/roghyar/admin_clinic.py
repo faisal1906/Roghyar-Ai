@@ -8,6 +8,7 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from .admin_identity import AdminDenied, Digest, Signature, StaffService, transaction
 from .booking_reservations import Key
@@ -15,6 +16,7 @@ from .doctor_schedules import LOCAL
 from .hospital_search import SearchModel
 from .red_flags import canonical
 from .schedule_confirmation import Confirmation, ConfirmationDenied, authenticate
+from .scoped_session import AuthorizationDenied
 
 
 class ClinicDecision(SearchModel):
@@ -80,6 +82,42 @@ class ClinicAuthority:
                 VALUES(:id,:actor,:revision,:hospital,:appointment,:expected_change,:slot_start,:slot_end,:action,:expiry,:basis,
                     :schedule_proof,:day,:approver)
             """),decision.model_dump()|{"day":schedule.day if schedule else None})
+
+    def revoke(self, kind: Literal["decision","approver"], subject: UUID, hospital: UUID, evidence: bytes):
+        """Withdraw clinic authority. Serialized with application, so later applications observe it."""
+        if (kind not in ("decision","approver") or not isinstance(subject,UUID) or not isinstance(hospital,UUID)
+                or type(evidence) is not bytes or not 0<len(evidence)<=65536
+                or not any(hospital in anchor.hospitals for anchor in self.anchors.values())):
+            raise AdminDenied("untrusted_clinic_authority")
+        with transaction(self.engine,"roghyar_staff_provisioner") as db:
+            db.execute(text("SELECT pg_advisory_xact_lock(16102,hashtext(CAST(:subject AS text)))"),{"subject":subject})
+            db.execute(text("""
+                INSERT INTO roghyar.staff_clinic_revocations(kind,subject,hospital,evidence_digest)
+                VALUES(:kind,:subject,:hospital,:digest) ON CONFLICT DO NOTHING
+            """),{"kind":kind,"subject":subject,"hospital":hospital,"digest":sha256(evidence).hexdigest()})
+
+
+class ReminderHandoff:
+    """Hands an authorized clinic confirmation to BK-05. Reminder authority remains a separately signed artifact."""
+
+    def __init__(self, worker):
+        self.worker=worker
+
+    def after_confirmation(self, event: UUID, approval):
+        if not isinstance(event,UUID):
+            raise AdminDenied("not_found")
+        try:
+            with self.worker.transaction() as db:
+                row=db.execute(text("""
+                    SELECT appointment_id,hospital FROM roghyar.staff_clinic_events
+                    WHERE id=:id AND result_status='confirmed'
+                """),{"id":event}).one_or_none()
+        except (SQLAlchemyError, AuthorizationDenied):
+            raise AdminDenied("dependency_unavailable") from None
+        if row is None or row.appointment_id!=approval.appointment or row.hospital!=approval.hospital:
+            raise AdminDenied("not_found")
+        # The database scheduler re-checks the current confirmed status under the doctor lock.
+        return self.worker.schedule(approval)
 
 
 class ClinicOperations:

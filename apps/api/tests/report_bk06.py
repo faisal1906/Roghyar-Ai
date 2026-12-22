@@ -13,12 +13,17 @@ BACKEND = ("test_bk06_facility_scope_and_permission", "test_bk06_live_membership
            "test_bk06_database_privileges_and_public_closure", "test_bk06_private_http",
            "test_bk06_clinic_confirmation_binding_and_notification[commit]",
            "test_bk06_clinic_confirmation_binding_and_notification[withdrawal]",
-           "test_bk06_clinic_confirmation_binding_and_notification[patient_cancel]")
+           "test_bk06_clinic_confirmation_binding_and_notification[patient_cancel]",
+           *(f"test_bk06_governed_proposal_handoff[{mode}]"
+             for mode in ("incorporate","mismatch","foreign","decline","withdrawal")),
+           *(f"test_bk06_clinic_revocation_and_race_matrix[{mode}]"
+             for mode in ("decision_revoked","approver_revoked","membership_superseded","revoke_race",
+                          "staff_race","patient_cancel_race","patient_reschedule_race")),
+           "test_bk06_private_http_clinic_mutation", "test_bk06_reminder_handoff_after_clinic_confirmation",
+           *(f"test_bk06_attendance_transitions[{case}]" for case in ("complete","no_show","pending","future")))
 BROWSER = ("BK06 private dashboard presents scoped records and clears the in-memory session",
            "BK06 public build does not mount the administration dashboard")
-OPEN_REQUIREMENTS = ("governed_doctor_and_schedule_submission_handoff", "admin_appointment_mutations_and_concurrency",
-                     "clinic_acknowledgement_revocation_and_race_matrix", "bk05_reminder_handoff",
-                     "dashboard_mutation_sections_and_live_browser_integration",
+OPEN_REQUIREMENTS = ("dashboard_mutation_sections_and_live_browser_integration",
                      "representative_admin_performance_and_full_security_matrix")
 
 

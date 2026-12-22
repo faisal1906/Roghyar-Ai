@@ -154,6 +154,8 @@ def test_migrated_postgis_readiness_and_utc():
             "staff_memberships": "subject revision hospital role active expires_at approver evidence_digest recorded_at",
             "staff_sessions": "id subject revision digest issued_at expires_at revoked_at",
             "staff_audit": "id actor revision hospital action target key_digest fingerprint submission recorded_at",
+            "staff_clinic_revocations": "kind subject hospital evidence_digest recorded_at",
+            "staff_proposal_outcomes": "proposal hospital outcome doctor_id doctor_revision reason processor recorded_at",
             "notification_consent": "sequence id subject channel locale policy reminders enabled recorded_at",
             "notification_outbox": "id appointment_id event_id patient_id consent_id kind channel locale version slot_start run_at expires_at state attempts lease worker lease_until provider message_id failure invalidated_at clinic_proof created_at",
             "notification_receipts": "provider event_id job_id message_id status occurred_at",
