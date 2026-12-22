@@ -557,3 +557,121 @@ def test_bk06_attendance_transitions(case, administration, doctors):
     assert result["provider_ack_status"]=="unavailable"
     with engine.begin() as owner:
         assert owner.scalar(text("SELECT status FROM roghyar.appointments WHERE id=:id"),{"id":appointment})==result["status"]
+
+
+ROLES = ("hospital_admin","appointment_manager","schedule_manager","provider_editor","auditor")
+READS = {"doctors":set(ROLES),"schedules":set(ROLES),"proposals":set(ROLES),
+         "appointments":{"hospital_admin","appointment_manager","auditor"},"audit":{"hospital_admin","auditor"}}
+REQUESTS = {"doctor_correction":{"hospital_admin","provider_editor"},"schedule_withdrawal":{"hospital_admin","schedule_manager"}}
+DECISIONS = {"hospital_admin","appointment_manager"}
+
+
+@pytest.mark.parametrize("role",ROLES)
+def test_bk06_role_security_matrix(role, administration):
+    first,second,service,login,_,_,enroll,_=administration
+    _,proof,token=enroll(role=role)
+    _,_,remote=enroll(role=role,hospital=second.hospital_id)
+    private=create_app(production=False)
+    private.include_router(private_admin_router(login,service,origin=ORIGIN,clinic=ClinicOperations(service)))
+    client=TestClient(private,base_url=ORIGIN)
+    headers={"Origin":ORIGIN,"Authorization":"Bearer "+client.post(
+        "/admin/session",json={"proof":proof},headers={"Origin":ORIGIN}).json()["token"]}
+    for section,allowed in READS.items():
+        response=client.get(f"/admin/{section}",headers=headers)
+        assert response.status_code==(200 if role in allowed else 403), section
+        if role in allowed:
+            assert response.json()["facility"]==str(first.hospital_id) and response.json()["role"]==role
+            # Facility comes from the persisted membership, never from client input.
+            assert client.get(f"/admin/{section}?facility={second.hospital_id}",headers=headers).status_code==422
+            remote_rows=service.page(remote,Page(section=section))["records"]
+            assert first.doctor_id not in {row.get("id") for row in remote_rows}|{row.get("doctor_id") for row in remote_rows}
+    for action,allowed in REQUESTS.items():
+        body={"target":str(first.doctor_id),"action":action,"evidence":"c"*64,"expected_revision":first.revision}
+        kind="doctors" if action.startswith("doctor_") else "schedules"
+        response=client.post(f"/admin/{kind}/proposals",json=body,headers=headers|{"Idempotency-Key":new_key()})
+        assert response.status_code==(202 if role in allowed else 403), action
+        wrong="schedules" if kind=="doctors" else "doctors"
+        assert client.post(f"/admin/{wrong}/proposals",json=body,
+                           headers=headers|{"Idempotency-Key":new_key()}).status_code==422
+        with pytest.raises(AdminDenied,match="^(not_found|forbidden)$"):
+            service.propose(remote,Proposal.model_validate_json(canonical_json(body)),new_key())
+    response=client.patch(f"/admin/appointments/{uuid4()}",json={"decision":str(uuid4())},
+                          headers=headers|{"Idempotency-Key":new_key()})
+    assert response.status_code==(404 if role in DECISIONS else 403)
+    for origin in ("https://attacker.example.invalid","null"):
+        assert client.get("/admin/doctors",headers=headers|{"Origin":origin}).status_code==403
+    assert client.get("/admin/doctors",headers={"Origin":ORIGIN,"Authorization":"Bearer staff1."+"b"*43}).status_code==401
+    assert client.get("/admin/patients",headers=headers).status_code in (404,422)
+    with service.authenticate(token) as (db,_):
+        for statement in ("SELECT phone_ciphertext FROM roghyar.patients","SELECT * FROM roghyar.otp_sessions",
+                          "SELECT * FROM roghyar.staff_clinic_approvals","SELECT * FROM roghyar.notification_outbox",
+                          "INSERT INTO roghyar.staff_proposal_outcomes(proposal,hospital,outcome,doctor_id,reason) "
+                          "VALUES(gen_random_uuid(),gen_random_uuid(),'declined',gen_random_uuid(),'duplicate')",
+                          "INSERT INTO roghyar.staff_clinic_revocations(kind,subject,hospital,evidence_digest) "
+                          "VALUES('approver',gen_random_uuid(),gen_random_uuid(),repeat('a',64))",
+                          "UPDATE roghyar.staff_memberships SET role='hospital_admin'",
+                          "UPDATE roghyar.staff_audit SET target=gen_random_uuid()"):
+            with pytest.raises(DBAPIError),db.begin_nested():
+                db.execute(text(statement))
+    assert client.delete("/admin/session",headers=headers).status_code==200
+    assert client.get("/admin/doctors",headers=headers).status_code==401
+
+
+def canonical_json(value):
+    from roghyar.red_flags import canonical
+    return canonical(value)
+
+
+def percentile(samples, fraction):
+    ordered=sorted(samples)
+    return ordered[min(len(ordered)-1,round(fraction*(len(ordered)-1)))]
+
+
+def test_bk06_synthetic_admin_benchmark(administration, doctors):
+    from time import perf_counter
+
+    first,_,service,_,_,_,enroll,connections=administration
+    subject,_,admin=enroll()
+    _,_,editor=enroll(role="provider_editor")
+    base=datetime.now(UTC).replace(minute=0,second=0,microsecond=0)-timedelta(days=20)
+    for index in range(240):
+        start=base+timedelta(minutes=30*index)
+        doctors.appointment(first,start,start+timedelta(minutes=20),"cancelled" if index%3 else "confirmed")
+    for _ in range(40):
+        service.propose(editor,Proposal(target=first.doctor_id,action="doctor_correction",
+            expected_revision=first.revision,evidence=sha256(urandom(8)).hexdigest()),new_key())
+    timings={}
+    for section in ("appointments","audit","proposals","doctors"):
+        samples=[]
+        for _ in range(25):
+            began=perf_counter()
+            assert service.page(admin,Page(section=section,limit=50))["records"]
+            samples.append((perf_counter()-began)*1000)
+        timings[section]=samples
+    reviewer,key=uuid4(),Ed25519PrivateKey.generate()
+    now=datetime.now(UTC)
+    authority=ClinicAuthority(connections["staff_provisioner"],{reviewer:ProvisioningAuthority(
+        key.public_key(),frozenset({first.hospital_id}),now-timedelta(minutes=1),now+timedelta(hours=1))},None)
+    ops,samples=ClinicOperations(service),[]
+    with engine.begin() as owner:
+        visits=owner.execute(text("""
+            SELECT id,slot_start,slot_end,status_changed_at FROM roghyar.appointments
+            WHERE doctor_id=:doctor AND status='confirmed' AND slot_end<now() ORDER BY slot_start LIMIT 20
+        """),{"doctor":first.doctor_id}).all()
+    assert len(visits)==20
+    for visit in visits:
+        body=ClinicDecision(id=uuid4(),actor=subject,hospital=first.hospital_id,revision=1,appointment=visit.id,
+            expected_change=visit.status_changed_at,slot_start=visit.slot_start,slot_end=visit.slot_end,
+            action="complete",expiry=datetime.now(UTC)+timedelta(minutes=10),basis=sha256(EVIDENCE).hexdigest(),
+            approver=reviewer,signature="0"*128)
+        body=body.model_copy(update={"signature":key.sign(body.signed_bytes()).hex()})
+        authority.record(body,EVIDENCE)
+        began=perf_counter()
+        assert ops.apply(admin,visit.id,body.id,uuid4().hex)["status"]=="completed"
+        samples.append((perf_counter()-began)*1000)
+    timings["clinic_transition"]=samples
+    for name,values in timings.items():
+        print(f"BK-06 synthetic benchmark {name}: n={len(values)} p50={percentile(values,.5):.3f}ms "
+              f"p95={percentile(values,.95):.3f}ms (disposable CI PostgreSQL, not production load)")
+        # A generous ceiling catches pathological plans without pretending to be a load test.
+        assert percentile(values,.95)<1500

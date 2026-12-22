@@ -53,6 +53,7 @@ jobs:
           ROGHYAR_TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
         shell: bash
         run: |
+          exec > >(tee "$RUNNER_TEMP/roundtrip.log") 2>&1
           python -m alembic -c apps/api/alembic.ini upgrade head
           python -m pytest -q -s apps/api/tests/test_postgis.py
           python -m alembic -c apps/api/alembic.ini downgrade 0015_notification_outbox
@@ -120,6 +121,35 @@ jobs:
         run: |
           PLAYWRIGHT_JUNIT_OUTPUT_FILE="$RUNNER_TEMP/phase3-browser.xml" \
             npm run test:e2e -- --reporter=list,junit | tee "$RUNNER_TEMP/phase2-browser.log"
+      - name: Exercise the private dashboard against live synthetic PostgreSQL
+        env:
+          ROGHYAR_DB_HOST: 127.0.0.1
+          ROGHYAR_DB_PORT: ${{ job.services.postgis.ports[5432] }}
+          ROGHYAR_DB_NAME: roghyar_phase0_ci
+          ROGHYAR_DB_USER: roghyar_ci
+          ROGHYAR_DB_PASSWORD: local-development-only
+          ROGHYAR_TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        shell: bash
+        run: |
+          BK06_LIVE_BROWSER_XML="$RUNNER_TEMP/bk06-live-browser.xml" python -m pytest -s apps/api/tests/live_admin_browser.py \
+            --junitxml="$RUNNER_TEMP/bk06-live.xml" | tee "$RUNNER_TEMP/bk06-live.log"
+      - name: Publish failure diagnostics as annotations
+        if: failure()
+        shell: bash
+        run: |
+          python - <<'EOF'
+          import os, pathlib, re
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          pattern = re.compile(r"FAILED|ERROR|Error|assert|Exception|^E\s|Timeout|expect\(")
+          for name in ("roundtrip.log", "phase2-browser.log", "bk06-live.log"):
+              path = temp / name
+              if not path.exists():
+                  continue
+              lines = [line for line in path.read_text(errors="replace").splitlines() if pattern.search(line)][-90:]
+              for start in range(0, len(lines), 30):
+                  chunk = "%0A".join(line.replace("%", "%25").replace("\r", "")[:300] for line in lines[start:start + 30])
+                  print(f"::error title={name} part {start // 30}::{chunk}")
+          EOF
       - name: Bind Phase 2 acceptance to the exact verified head
         env:
           VERIFIED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -127,7 +157,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$VERIFIED_HEAD"
           evidence="$RUNNER_TEMP/phase2-evidence.md"
-          printf '## Phase 2 engineering verification\n\nTested commit: `%s`\n\n[Hosted run](%s/%s/actions/runs/%s) · [Acceptance report](%s/%s/blob/%s/docs/29_PHASE_2_ACCEPTANCE_REPORT.md)\n\n' \
+          printf '## Phase 2 engineering verification\n\nTested commit: `%s`\n\n[Hosted run](%s/%s/actions/runs/%s) Â· [Acceptance report](%s/%s/blob/%s/docs/29_PHASE_2_ACCEPTANCE_REPORT.md)\n\n' \
             "$VERIFIED_HEAD" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$VERIFIED_HEAD" > "$evidence"
           printf '\n```text\n' >> "$evidence"
